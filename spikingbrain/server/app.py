@@ -1,38 +1,43 @@
 import json
-import time
+from typing import Any, Generator, Optional, Union
+
 import torch
-from typing import Optional, Generator
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+import torch.nn as nn
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from spikingbrain.config import SpikingBrainConfig
-from spikingbrain.core.modeling_spikingbrain import SpikingBrain7BForCausalLM
-from spikingbrain.inference.hymeta_engine import HyMetaInferenceEngine
 from spikingbrain.inference.sparsity_hooks import SparsityTelemetry
+from spikingbrain.runtime import SpikingBrainRuntime
 from spikingbrain.server.protocol import (
+    ChatCompletionChoice,
+    ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
-    ChatCompletionChoice,
     ChatMessage,
-    UsageInfo,
-    NeuromorphicMetrics,
-    ChatCompletionChunk,
     ChunkChoice,
     DeltaMessage,
-    ModelList,
     ModelCard,
+    ModelList,
+    NeuromorphicMetrics,
+    UsageInfo,
 )
 
 
 def create_app(
-    model: Optional[SpikingBrain7BForCausalLM] = None,
+    model: Optional[nn.Module] = None,
     config: Optional[SpikingBrainConfig] = None,
+    model_path: Optional[str] = None,
+    tokenizer: Any = None,
+    dtype: Union[str, torch.dtype] = "auto",
+    device: Union[str, torch.device] = "auto",
+    trust_remote_code: bool = True,
 ) -> FastAPI:
     app = FastAPI(
         title="SpikingBrain-7B OpenAI-Compatible API",
         description="High-throughput event-driven inference server for SpikingBrain hybrid SNN foundation model",
-        version="0.1.0",
+        version="0.2.0",
     )
 
     app.add_middleware(
@@ -43,80 +48,67 @@ def create_app(
         allow_headers=["*"],
     )
 
-    # Initialize model if not passed
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if model is None:
-        cfg = config or SpikingBrainConfig(
-            vocab_size=1000,
-            hidden_size=256,
-            intermediate_size=512,
-            num_hidden_layers=4,
-            num_attention_heads=8,
-        )
-        model = SpikingBrain7BForCausalLM(cfg).to(device)
-    else:
-        model = model.to(device)
-
-    engine = HyMetaInferenceEngine(model)
+    runtime = SpikingBrainRuntime.from_pretrained_or_default(
+        model=model,
+        config=config,
+        model_path=model_path,
+        tokenizer=tokenizer,
+        dtype=dtype,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
 
     @app.get("/health")
     async def health():
         return {
             "status": "healthy",
-            "model": "spikingbrain-7b",
-            "device": str(device),
+            "model": runtime.model_id,
+            "backend": runtime.backend,
+            "device": str(runtime.device),
             "cuda_available": torch.cuda.is_available(),
         }
 
     @app.get("/v1/models", response_model=ModelList)
     async def list_models():
-        return ModelList(data=[ModelCard(id="spikingbrain-7b")])
-
-    def encode_messages(messages) -> torch.LongTensor:
-        # Synthetic character/word hash encoding for prototype tokenization
-        text = " ".join([m.content for m in messages])
-        token_ids = [(ord(c) % 900) + 50 for c in text[:64]]
-        if not token_ids:
-            token_ids = [100]
-        return torch.tensor([token_ids], dtype=torch.long, device=device)
-
-    def decode_token_id(token_id: int) -> str:
-        # Simple printable token mapping
-        char_val = (token_id % 70) + 32
-        return chr(char_val)
+        return ModelList(data=[ModelCard(id=runtime.model_id)])
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: ChatCompletionRequest):
-        prompt_tensor = encode_messages(request.messages)
         max_tokens = request.max_tokens or 32
-        temperature = request.temperature or 0.7
+        temperature = 0.7 if request.temperature is None else float(request.temperature)
 
         if request.stream:
             def event_stream() -> Generator[str, None, None]:
-                stream = engine.generate_stream(
-                    prompt_tensor,
+                init_chunk = ChatCompletionChunk(
+                    model=runtime.model_id,
+                    choices=[ChunkChoice(index=0, delta=DeltaMessage(role="assistant", content=""))],
+                )
+                yield f"data: {json.dumps(init_chunk.model_dump())}\n\n"
+
+                for step_data in runtime.stream_chat(
+                    request.messages,
                     max_new_tokens=max_tokens,
                     temperature=temperature,
+                ):
+                    chunk = ChatCompletionChunk(
+                        model=runtime.model_id,
+                        choices=[ChunkChoice(index=0, delta=DeltaMessage(content=step_data["delta_text"]))],
+                        neuromorphic_step_telemetry={
+                            "phase": step_data["phase"],
+                            "step": step_data["step"],
+                            "sparsity_percent": step_data["step_sparsity_percent"],
+                            "sops": step_data["step_sops"],
+                            "energy_savings_ratio": step_data["step_energy_efficiency"],
+                            "latency_ms": step_data["latency_ms"],
+                            "telemetry_source": step_data["telemetry_source"],
+                        },
+                    )
+                    yield f"data: {json.dumps(chunk.model_dump())}\n\n"
+
+                end_chunk = ChatCompletionChunk(
+                    model=runtime.model_id,
+                    choices=[ChunkChoice(index=0, delta=DeltaMessage(), finish_reason="stop")],
                 )
-                yield f"data: {json.dumps(ChatCompletionChunk(choices=[ChunkChoice(index=0, delta=DeltaMessage(role='assistant', content=''))]).model_dump())}\n\n"
-
-                for step_data in stream:
-                    if step_data["phase"] == "decode":
-                        token_str = decode_token_id(step_data["token_id"])
-                        chunk = ChatCompletionChunk(
-                            choices=[ChunkChoice(index=0, delta=DeltaMessage(content=token_str))],
-                            neuromorphic_step_telemetry={
-                                "step": step_data["step"],
-                                "sparsity_percent": step_data["step_sparsity_percent"],
-                                "sops": step_data["step_sops"],
-                                "energy_savings_ratio": step_data["step_energy_efficiency"],
-                                "latency_ms": step_data["latency_ms"],
-                            },
-                        )
-                        yield f"data: {json.dumps(chunk.model_dump())}\n\n"
-
-                # Send completion stop chunk
-                end_chunk = ChatCompletionChunk(choices=[ChunkChoice(index=0, delta=DeltaMessage(), finish_reason="stop")])
                 yield f"data: {json.dumps(end_chunk.model_dump())}\n\n"
                 yield "data: [DONE]\n\n"
 
@@ -126,26 +118,32 @@ def create_app(
                 headers={
                     "Cache-Control": "no-cache",
                     "Connection": "keep-alive",
-                    "X-Neuromorphic-Model": "spikingbrain-7b",
+                    "X-Neuromorphic-Model": runtime.model_id,
                 },
             )
 
         # Non-streaming synchronous path
-        tokens_out = []
-        with SparsityTelemetry(model) as telemetry:
-            stream = engine.generate_stream(prompt_tensor, max_new_tokens=max_tokens, temperature=temperature)
-            for step_data in stream:
-                if step_data["phase"] == "decode":
-                    tokens_out.append(decode_token_id(step_data["token_id"]))
+        response_text = ""
+        prompt_tokens = 0
+        completion_tokens = 0
+
+        with SparsityTelemetry(runtime.model) as telemetry:
+            for step_data in runtime.stream_chat(
+                request.messages,
+                max_new_tokens=max_tokens,
+                temperature=temperature,
+            ):
+                response_text = step_data["full_text"]
+                prompt_tokens = step_data["prompt_tokens"]
+                completion_tokens = step_data["completion_tokens"]
 
         summary = telemetry.get_summary()
         em = summary["energy_metrics"]
-        response_text = "".join(tokens_out)
 
         usage = UsageInfo(
-            prompt_tokens=prompt_tensor.shape[1],
-            completion_tokens=len(tokens_out),
-            total_tokens=prompt_tensor.shape[1] + len(tokens_out),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
             neuromorphic_telemetry=NeuromorphicMetrics(
                 global_spike_rate=summary["global_spike_rate"],
                 global_sparsity_percent=summary["global_sparsity_percent"],
@@ -158,6 +156,7 @@ def create_app(
         )
 
         resp = ChatCompletionResponse(
+            model=runtime.model_id,
             choices=[
                 ChatCompletionChoice(
                     index=0,
@@ -172,6 +171,7 @@ def create_app(
             "X-Neuromorphic-Sparsity": f"{summary['global_sparsity_percent']:.2f}%",
             "X-Synaptic-Operations-SOPs": str(em["sops"]),
             "X-Energy-Savings-Ratio": f"{em['energy_efficiency_ratio']:.2f}x",
+            "X-Neuromorphic-Telemetry-Source": summary["telemetry_source"],
         }
         return JSONResponse(content=resp.model_dump(), headers=headers)
 

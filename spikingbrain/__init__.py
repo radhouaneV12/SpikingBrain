@@ -20,6 +20,7 @@ from spikingbrain.peft.spike_lora import (
     merge_spike_lora,
 )
 from spikingbrain.profiler.reporter import SpikeProfilerReporter
+from spikingbrain.runtime import PrototypeTokenizer, SpikingBrainRuntime
 from spikingbrain.server.app import create_app
 from spikingbrain.webui.dashboard import build_webui
 
@@ -36,6 +37,8 @@ __all__ = [
     "inject_spike_lora",
     "merge_spike_lora",
     "SpikeProfilerReporter",
+    "PrototypeTokenizer",
+    "SpikingBrainRuntime",
     "create_app",
     "build_webui",
     "__version__",

@@ -77,13 +77,24 @@ class SpikingBrain7BForCausalLM(SpikingBrain7BPreTrainedModel, GenerationMixin):
     def forward(
         self,
         input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.LongTensor] = None,
         state_cache: Optional[SpikingStateCache] = None,
+        past_key_values: Optional[SpikingStateCache] = None,
+        use_cache: Optional[bool] = None,
         return_dict: Optional[bool] = None,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        return_dict = (
+            return_dict
+            if return_dict is not None
+            else getattr(self.config, "return_dict", True)
+        )
 
-        hidden_states, all_spikes = self.model(input_ids, state_cache=state_cache)
+        active_cache = state_cache if state_cache is not None else past_key_values
+        if use_cache and active_cache is None:
+            active_cache = SpikingStateCache()
+
+        hidden_states, all_spikes = self.model(input_ids, state_cache=active_cache)
         logits = self.lm_head(hidden_states)
 
         loss = None
@@ -97,13 +108,13 @@ class SpikingBrain7BForCausalLM(SpikingBrain7BPreTrainedModel, GenerationMixin):
             )
 
         if not return_dict:
-            output = (logits, state_cache, all_spikes)
+            output = (logits, active_cache, all_spikes)
             return ((loss,) + output) if loss is not None else output
 
         return CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=state_cache,
+            past_key_values=active_cache,
             hidden_states=hidden_states,
         )
 

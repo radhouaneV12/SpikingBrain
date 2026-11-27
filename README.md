@@ -68,7 +68,11 @@ merge_spike_lora(model)
 
 ### Launch the OpenAI-Compatible API Server
 ```powershell
+# Prototype / offline mode
 .venv\Scripts\python.exe -m spikingbrain.server --port 8000
+
+# Real HuggingFace / BICLab SpikingBrain-7B checkpoint
+.venv\Scripts\python.exe -m spikingbrain.server --model-path /path/to/V1-7B-sft-s3-reasoning --dtype bfloat16 --port 8000
 ```
 
 Query via `curl` with streaming tokens:
@@ -85,10 +89,15 @@ Every response header exposes live neuromorphic metrics:
 - `X-Neuromorphic-Sparsity`: `96.40%`
 - `X-Synaptic-Operations-SOPs`: `144`
 - `X-Energy-Savings-Ratio`: `145.38x`
+- `X-Neuromorphic-Telemetry-Source`: `lif_neurons` | `w8aspike_quant_linear` | `activation_probe`
 
 ### Launch the Interactive WebUI Playground
 ```powershell
+# Prototype / offline mode
 .venv\Scripts\python.exe -m spikingbrain.webui --port 7860
+
+# Real HuggingFace / BICLab SpikingBrain-7B checkpoint
+.venv\Scripts\python.exe -m spikingbrain.webui --model-path /path/to/V1-7B-sft-s3-reasoning --dtype bfloat16 --port 7860
 ```
 Open `http://localhost:7860` to access the live streaming chat and real-time neuromorphic sparsity dashboard.
 
